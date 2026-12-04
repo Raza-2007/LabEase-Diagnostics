@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "lab-app",
+      "runtimeExecutable": "java",
+      "runtimeArgs": ["-cp", "out", "lab.Main"],
+      "port": 8080
+    }
+  ]
+}
