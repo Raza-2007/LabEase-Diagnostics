@@ -4,7 +4,7 @@ import lab.model.Booking;
 import lab.model.LabTest;
 import lab.model.Parameter;
 import lab.model.Status;
-import lab.store.BookingStore;
+import lab.store.BookingRepository;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -23,10 +23,10 @@ import java.util.Map;
 public class BookingService {
     private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
-    private final BookingStore store;
+    private final BookingRepository store;
     private final List<Booking> bookings;
 
-    public BookingService(BookingStore store) {
+    public BookingService(BookingRepository store) {
         this.store = store;
         this.bookings = new ArrayList<>(store.loadAll());
     }
@@ -69,8 +69,8 @@ public class BookingService {
 
         Booking b = new Booking(nextId(), name, ageValue, gender, digits, testCodes, date, slot, collection,
                 LocalDateTime.now().format(STAMP), Status.BOOKED, Map.of());
+        store.insert(b);
         bookings.add(b);
-        store.saveAll(bookings);
         return b;
     }
 
@@ -94,8 +94,14 @@ public class BookingService {
     public synchronized void markCollected(String id) {
         Booking b = require(id);
         if (b.status() != Status.BOOKED) throw new IllegalStateException("Sample already collected for " + b.id());
+        Status prev = b.status();
         b.setStatus(Status.SAMPLE_COLLECTED);
-        store.saveAll(bookings);
+        try {
+            store.update(b);
+        } catch (RuntimeException e) {
+            b.setStatus(prev);
+            throw e;
+        }
     }
 
     /**
@@ -118,10 +124,19 @@ public class BookingService {
                 throw new IllegalArgumentException(p.name() + " must be a positive number.");
             }
         }
+        Map<String, Double> previousResults = new LinkedHashMap<>(b.results());
+        Status previousStatus = b.status();
         b.results().clear();
         b.results().putAll(parsed);
         b.setStatus(Status.REPORT_READY);
-        store.saveAll(bookings);
+        try {
+            store.update(b);
+        } catch (RuntimeException e) {
+            b.results().clear();
+            b.results().putAll(previousResults);
+            b.setStatus(previousStatus);
+            throw e;
+        }
     }
 
     public int total(Booking b) {

@@ -24,13 +24,14 @@ import java.util.Map;
  * Because a patient could type '|' or a new line into their name, every field is escaped
  * (\ becomes \\, | becomes \p, newline becomes \n) before writing and un-escaped when reading.
  */
-public class BookingStore {
+public class BookingStore implements BookingRepository {
     private final Path file;
 
     public BookingStore(Path file) {
         this.file = file;
     }
 
+    @Override
     public List<Booking> loadAll() {
         List<Booking> list = new ArrayList<>();
         if (!Files.exists(file)) return list;
@@ -42,6 +43,26 @@ public class BookingStore {
             throw new UncheckedIOException(e);
         }
         return list;
+    }
+
+    @Override
+    public void insert(Booking booking) {
+        List<Booking> all = loadAll();
+        all.add(booking);
+        saveAll(all);
+    }
+
+    @Override
+    public void update(Booking booking) {
+        List<Booking> all = loadAll();
+        for (int i = 0; i < all.size(); i++) {
+            if (all.get(i).id().equals(booking.id())) {
+                all.set(i, booking);
+                saveAll(all);
+                return;
+            }
+        }
+        throw new IllegalStateException("Booking not found in store: " + booking.id());
     }
 
     /** Writes everything to a temp file first, then swaps it in, so a crash never leaves a half-written file. */

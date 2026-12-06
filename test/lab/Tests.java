@@ -6,9 +6,14 @@ import lab.model.Status;
 import lab.service.BookingService;
 import lab.service.Catalog;
 import lab.store.BookingStore;
+import lab.store.Env;
+import lab.store.Json;
+import lab.store.SupabaseBookingStore;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -30,6 +35,9 @@ public class Tests {
         run("results need collected sample", Tests::statusFlow);
         run("non-numeric result rejected", Tests::nonNumericResult);
         run("full flow reaches REPORT_READY", Tests::fullFlow);
+        run("json round-trips special characters and nested types", Tests::jsonRoundTrip);
+        run("env loader reads .env with quotes and comments", Tests::envLoader);
+        run("supabase store CRUD and service rollback work", Tests::supabaseStoreFlow);
 
         System.out.println();
         System.out.println(passed + " passed, " + failed + " failed");
@@ -131,6 +139,106 @@ public class Tests {
         check(s.find(b.id()).status() == Status.SAMPLE_COLLECTED, "then SAMPLE_COLLECTED");
         s.saveResults(b.id(), Map.of("Fasting Glucose", "92"));
         check(s.find(b.id()).status() == Status.REPORT_READY, "then REPORT_READY");
+    }
+
+    static void jsonRoundTrip() {
+        Map<String, Object> input = new LinkedHashMap<>();
+        input.put("id", "LAB-1001");
+        input.put("name", "Ravi \"Kumar\"\nLine\\2\t<script>");
+        input.put("age", 34);
+        input.put("test_codes", List.of("CBC", "BSF"));
+        input.put("results", Map.of("Fasting Glucose", 98.5));
+        input.put("active", true);
+        input.put("note", null);
+
+        String encoded = Json.stringify(input);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> decoded = (Map<String, Object>) Json.parse(encoded);
+        check(input.get("id").equals(decoded.get("id")), "id should match");
+        check(input.get("name").equals(decoded.get("name")), "escaped string should match");
+        check(((Number) decoded.get("age")).intValue() == 34, "age should match");
+        check(List.of("CBC", "BSF").equals(decoded.get("test_codes")), "array should match");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> res = (Map<String, Object>) decoded.get("results");
+        check(((Number) res.get("Fasting Glucose")).doubleValue() == 98.5, "double result should match");
+        check(Boolean.TRUE.equals(decoded.get("active")), "boolean should match");
+        check(decoded.get("note") == null, "null should match");
+    }
+
+    static void envLoader() throws Exception {
+        Path tmp = Files.createTempFile("lab", ".env");
+        Files.writeString(tmp, """
+                # Comment line
+                SUPABASE_URL="https://demo.supabase.co"
+                export SUPABASE_SERVICE_ROLE_KEY='secret-key'
+                STAFF_PIN=5678
+                """);
+        Env env = Env.load(tmp);
+        Files.deleteIfExists(tmp);
+        check("https://demo.supabase.co".equals(env.get("SUPABASE_URL")), "url should load");
+        check("secret-key".equals(env.get("SUPABASE_SERVICE_ROLE_KEY")), "quoted key should load");
+        check("5678".equals(env.get("STAFF_PIN")), "pin should load");
+        check("8080".equals(env.get("PORT", "8080")), "missing key should use default");
+    }
+
+    static void supabaseStoreFlow() {
+        List<Map<String, Object>> table = new ArrayList<>();
+        boolean[] failNext = {false};
+
+        SupabaseBookingStore.Transport fakeTransport = (method, url, body, prefer) -> {
+            if (failNext[0]) {
+                failNext[0] = false;
+                return new SupabaseBookingStore.Response(500, "{\"message\":\"db error\"}");
+            }
+            if (method.equals("GET") && url.startsWith("https://demo.supabase.co/rest/v1/bookings")) {
+                return new SupabaseBookingStore.Response(200, Json.stringify(table));
+            }
+            if (method.equals("POST") && url.equals("https://demo.supabase.co/rest/v1/bookings")) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> row = (Map<String, Object>) Json.parse(body);
+                table.add(row);
+                return new SupabaseBookingStore.Response(201, "");
+            }
+            if (method.equals("PATCH") && url.contains("id=eq.")) {
+                String id = url.substring(url.indexOf("id=eq.") + 6);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> patch = (Map<String, Object>) Json.parse(body);
+                for (Map<String, Object> row : table) {
+                    if (id.equals(row.get("id"))) {
+                        row.putAll(patch);
+                        return new SupabaseBookingStore.Response(204, "");
+                    }
+                }
+                return new SupabaseBookingStore.Response(404, "not found");
+            }
+            return new SupabaseBookingStore.Response(400, "unexpected request: " + method + " " + url);
+        };
+
+        SupabaseBookingStore store = new SupabaseBookingStore("https://demo.supabase.co/", fakeTransport);
+        BookingService service = new BookingService(store);
+        Booking b = service.create("Meera Nair", "31", "Female", "9876543210",
+                List.of("BSF"), "2026-12-10", "08:00 - 09:00", "Lab Visit");
+        check("LAB-1001".equals(b.id()), "created id in supabase store");
+
+        // Verify rollback if Supabase update fails
+        failNext[0] = true;
+        try {
+            service.markCollected(b.id());
+            check(false, "expected failure when supabase returns 500");
+        } catch (IllegalStateException expected) {
+            check(service.find(b.id()).status() == Status.BOOKED, "status should roll back on store error");
+        }
+
+        service.markCollected(b.id());
+        service.saveResults(b.id(), Map.of("Fasting Glucose", "95"));
+
+        // Reload into a fresh BookingService from the simulated Supabase table
+        BookingService reloaded = new BookingService(store);
+        Booking fetched = reloaded.find("LAB-1001");
+        check(fetched != null, "booking should reload from supabase");
+        check("Meera Nair".equals(fetched.name()), "name should match");
+        check(fetched.status() == Status.REPORT_READY, "status should be REPORT_READY");
+        check(fetched.results().get("Fasting Glucose") == 95.0, "result should reload");
     }
 
     // ---------- helpers ----------

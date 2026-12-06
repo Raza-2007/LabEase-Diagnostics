@@ -24,11 +24,12 @@ import java.util.Map;
  * method (GET/POST) and the path. Staff URLs check the login cookie first.
  */
 public class Router implements HttpHandler {
-    private static final String STAFF_PIN = "1234";
+    private static final String DEFAULT_STAFF_PIN = "1234";
     private static final String COOKIE = "staff_session";
 
     private final BookingService service;
     private final Path staticDir;
+    private final String staffPin;
     /** Random token given to the browser after a correct PIN; regenerated each time the app starts. */
     private final String staffToken = newToken();
 
@@ -39,8 +40,13 @@ public class Router implements HttpHandler {
     }
 
     public Router(BookingService service, Path staticDir) {
+        this(service, staticDir, DEFAULT_STAFF_PIN);
+    }
+
+    public Router(BookingService service, Path staticDir, String staffPin) {
         this.service = service;
         this.staticDir = staticDir;
+        this.staffPin = (staffPin == null || staffPin.isBlank()) ? DEFAULT_STAFF_PIN : staffPin.trim();
     }
 
     @Override
@@ -129,7 +135,7 @@ public class Router implements HttpHandler {
     // ---------- staff actions ----------
 
     private void staffLogin(HttpExchange ex) throws IOException {
-        if (STAFF_PIN.equals(Http.form(ex).get("pin"))) {
+        if (staffPin.equals(Http.form(ex).get("pin"))) {
             ex.getResponseHeaders().add("Set-Cookie", COOKIE + "=" + staffToken + "; Path=/; HttpOnly; SameSite=Strict");
             Http.redirect(ex, "/staff");
         } else {
